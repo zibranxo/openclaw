@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { afterAll, expect, it, vi } from "vitest";
+import { isHiddenChatCommentary } from "../../ui/src/pages/chat/chat-thread-facts.ts";
 import {
   setRuntimeConfigSnapshot,
   clearRuntimeConfigSnapshot,
@@ -20,6 +21,7 @@ import { buildPreparedCliRunContext } from "./cli-runner.test-helpers.js";
 import { createCliTurnInterruptRequest } from "./cli-runner/execute-turn-interrupt.js";
 import { loadCliSessionHistoryMessages } from "./cli-runner/session-history.js";
 import { resolveClaudeCliProjectDirForWorkspace } from "./command/claude-cli-project-dir.js";
+import { isIntermediateAssistantTranscriptMessage } from "./embedded-agent-runner/message-visibility.js";
 import { SessionManager } from "./sessions/session-manager.js";
 
 const { execute } = vi.hoisted(() => ({ execute: vi.fn() }));
@@ -356,4 +358,143 @@ it.each([
   expect(index.count).toBe(3);
   expect(index.rows(0, 3).map((row) => row.local_seq)).toEqual([null, null, 1]);
   index.close();
+});
+
+it("keys a completed turn's pre-tool text as commentary and keeps the answer", async () => {
+  const { target, context } = await prepareHistoryRun("commentary", "commentary-run");
+  execute.mockImplementationOnce(async (_context, _session, options) => {
+    options?.onNativeReply?.({
+      cliSessionId: "native",
+      externalId: "progress-uuid",
+      text: "Let me check the prices.",
+      timestamp: 1,
+    });
+    options?.onNativeReply?.({
+      cliSessionId: "native",
+      externalId: "final-uuid",
+      text: "Done.",
+      timestamp: 2,
+    });
+    return {
+      text: "Done.",
+      rawFinalText: "Done.",
+      sessionId: "native",
+      resumeCheckpointId: "final-uuid",
+    };
+  });
+  await runPreparedCliAgent(context);
+  const history = await loadCliSessionHistoryMessages({ sessionTarget: target });
+  expect(history).toHaveLength(2);
+  expect(history[0]).toMatchObject({
+    content: [{ type: "text", text: "Let me check the prices." }],
+    stopReason: "stop",
+    openclawStreamFallback: {
+      source: "segment",
+      itemId: "cli-assistant:commentary-run:interim:native:progress-uuid",
+      replacementText: "Let me check the prices.",
+    },
+    __openclaw: {
+      importedFrom: "claude-cli",
+      cliSessionId: "native",
+      externalId: "progress-uuid",
+    },
+  });
+  expect(isIntermediateAssistantTranscriptMessage(history[0])).toBe(true);
+  expect(isHiddenChatCommentary({ persistCommentary: false }, history[0])).toBe(true);
+  expect(isHiddenChatCommentary({ persistCommentary: true }, history[0])).toBe(false);
+  expect(history[1]).toMatchObject({
+    content: [{ type: "text", text: "Done." }],
+    stopReason: "stop",
+  });
+  expect(history[1]).not.toHaveProperty("openclawStreamFallback");
+  expect(isIntermediateAssistantTranscriptMessage(history[1])).toBe(false);
+  expect(isHiddenChatCommentary({ persistCommentary: false }, history[1])).toBe(false);
+});
+
+it("keeps a held answer when pre-tool commentary repeats transformed text", async () => {
+  const { target, context } = await prepareHistoryRun("repeat-held", "repeat-held-run");
+  const replies: CliNativeReply[] = [];
+  const parser = createClaudeParser({ onNativeReply: (reply) => replies.push(reply) });
+  parser.push(
+    joinJsonlFrames(
+      { type: "system", subtype: "init", session_id: "native-repeat" },
+      {
+        type: "assistant",
+        uuid: "progress-repeat",
+        message: { role: "assistant", content: [{ type: "text", text: "Checking now." }] },
+      },
+      {
+        type: "assistant",
+        uuid: "tool-call-1",
+        message: {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "toolu_1", name: "read", input: {} }],
+        },
+      },
+      {
+        type: "assistant",
+        uuid: "held-repeat",
+        message: { role: "assistant", content: [{ type: "text", text: "Checking now." }] },
+      },
+      {
+        type: "result",
+        subtype: "success",
+        result: "Checking now.",
+        session_id: "native-repeat",
+        openclaw_interim_result: true,
+      },
+      {
+        type: "assistant",
+        uuid: "final-uuid",
+        message: { role: "assistant", content: [{ type: "text", text: "Final." }] },
+      },
+      {
+        type: "result",
+        subtype: "success",
+        result: "Final.",
+        session_id: "native-repeat",
+      },
+      "",
+    ),
+  );
+  parser.finish();
+  const output = parser.getOutput();
+  if (!output) {
+    throw new Error("Expected completed CLI output");
+  }
+  const replacements = [{ from: "Checking", to: "Verifying" }];
+  execute.mockImplementationOnce(async (_context, _session, options) => {
+    for (const reply of replies) {
+      options?.onNativeReply?.({
+        ...reply,
+        text: reply.text.replace("Checking", "Verifying"),
+      });
+    }
+    return transformCliResultText(output, replacements);
+  });
+  context.backendResolved.textTransforms = { output: replacements };
+  await runPreparedCliAgent(context);
+  const history = await loadCliSessionHistoryMessages({ sessionTarget: target });
+  expect(history).toHaveLength(3);
+  expect(history[0]).toMatchObject({
+    content: [{ type: "text", text: "Verifying now." }],
+    openclawStreamFallback: {
+      source: "segment",
+      itemId: "cli-assistant:repeat-held-run:interim:native-repeat:progress-repeat",
+      replacementText: "Verifying now.",
+    },
+    __openclaw: { externalId: "progress-repeat" },
+  });
+  expect(isIntermediateAssistantTranscriptMessage(history[0])).toBe(true);
+  expect(history[1]).toMatchObject({
+    content: [{ type: "text", text: "Verifying now." }],
+    __openclaw: { externalId: "held-repeat" },
+  });
+  expect(history[1]).not.toHaveProperty("openclawStreamFallback");
+  expect(isIntermediateAssistantTranscriptMessage(history[1])).toBe(false);
+  expect(history[2]).toMatchObject({
+    content: [{ type: "text", text: "Final." }],
+    __openclaw: { externalId: "final-uuid" },
+  });
+  expect(history[2]).not.toHaveProperty("openclawStreamFallback");
 });

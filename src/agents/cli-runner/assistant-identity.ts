@@ -65,6 +65,48 @@ function includeStreamedNarration(
     : replies;
 }
 
+function collectHeldAnswerReplyKeys(params: {
+  output: CliOutput;
+  replies: readonly CliNativeReply[];
+  terminal?: Pick<CliNativeReply, "cliSessionId" | "externalId" | "text">;
+}): Set<string> | undefined {
+  const { output, replies, terminal } = params;
+  if (output.answerCheckpointIds?.length) {
+    return new Set(output.answerCheckpointIds);
+  }
+  if (!output.answerTextParts?.length || !output.textParts?.length) {
+    return undefined;
+  }
+  const terminalKey = terminal ? cliNativeReplyKey(terminal) : undefined;
+  const partCount = output.textParts.length;
+  const nonTerminalAnswerTexts: string[] = [];
+  for (const index of output.answerTextParts) {
+    const part = output.textParts[index];
+    if (!part) {
+      continue;
+    }
+    if (terminalKey && index === partCount - 1 && part === terminal?.text) {
+      continue;
+    }
+    nonTerminalAnswerTexts.push(part);
+  }
+  if (!nonTerminalAnswerTexts.length) {
+    return undefined;
+  }
+  // Match held answers from latest to earliest so earlier repeated pre-tool text stays commentary.
+  const keys = new Set<string>();
+  const nonTerminal = replies.filter((reply) => cliNativeReplyKey(reply) !== terminalKey);
+  let remaining = nonTerminalAnswerTexts.length - 1;
+  for (let i = nonTerminal.length - 1; i >= 0 && remaining >= 0; i--) {
+    const reply = nonTerminal[i]!;
+    if (reply.text === nonTerminalAnswerTexts[remaining]) {
+      keys.add(cliNativeReplyKey(reply));
+      remaining -= 1;
+    }
+  }
+  return keys.size ? keys : undefined;
+}
+
 export function resolveCliAssistantRows(params: {
   output: CliOutput;
   finalMessageText?: string;
@@ -76,6 +118,7 @@ export function resolveCliAssistantRows(params: {
   text: string;
   nativeIdentity?: Pick<CliNativeReply, "cliSessionId" | "externalId">;
   nativeReplies: (CliNativeReply | CliPreToolText)[];
+  answerReplyKeys?: ReadonlySet<string>;
   sourceReplyCheckpointKey?: string;
 } {
   const { output } = params;
@@ -100,6 +143,10 @@ export function resolveCliAssistantRows(params: {
       : !params.sourceReplyWasDelivered && !output.pendingNativeText
         ? replies.at(-1)
         : undefined;
+  const answerReplyKeys =
+    !output.yielded && !output.terminalInterruption
+      ? collectHeldAnswerReplyKeys({ output, replies, terminal })
+      : undefined;
   return {
     text: params.sourceReplyWasDelivered
       ? ""
@@ -108,6 +155,7 @@ export function resolveCliAssistantRows(params: {
       ? { nativeIdentity: { cliSessionId: terminal.cliSessionId, externalId: terminal.externalId } }
       : {}),
     ...(terminal && receipt ? { sourceReplyCheckpointKey: receipt.mirrorKey } : {}),
+    ...(answerReplyKeys ? { answerReplyKeys } : {}),
     nativeReplies:
       terminal &&
       params.deliveryText &&

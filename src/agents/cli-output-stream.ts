@@ -83,6 +83,7 @@ export function createCliJsonlStreamingParser(params: CliJsonlStreamingParserOpt
   let previousMessageHadToolUse = false;
   let sessionId: string | undefined;
   let resumeCheckpointId: string | undefined;
+  let segmentNativeReplyId: string | undefined;
   let usage: CliUsage | undefined;
   const usageObserver = createCliUsageObserver(params);
   let output: CliOutput | null = null;
@@ -319,6 +320,7 @@ export function createCliJsonlStreamingParser(params: CliJsonlStreamingParserOpt
 
   const resetReplySegment = () => {
     nativeReplies.start(undefined);
+    segmentNativeReplyId = undefined;
     segmentStart = assistantText.length;
     currentMessageStart = segmentStart;
     preserveFrom = segmentStart;
@@ -384,6 +386,7 @@ export function createCliJsonlStreamingParser(params: CliJsonlStreamingParserOpt
       );
       if (nativeSource) {
         pendingNativeText = "";
+        segmentNativeReplyId = nativeId;
       }
       params.onAssistantMessage?.(assistant);
       params.onObservedModel?.(assistant.model);
@@ -498,14 +501,28 @@ export function createCliJsonlStreamingParser(params: CliJsonlStreamingParserOpt
         if (textParts.length > 1 || output?.textParts || interim) {
           settled.textParts = textParts;
           const answers = output?.answerTextParts ?? [];
+          const checkpoints = output?.answerCheckpointIds ?? [];
           if (
             completedInterim &&
             prepareAgentRunTerminalReply({ rawText: finalMessageText }).terminalReply
               .disposition === "visible"
           ) {
             settled.answerTextParts = [...answers, partIndex];
-          } else if (answers.length) {
-            settled.answerTextParts = answers;
+            if (sessionId && segmentNativeReplyId) {
+              settled.answerCheckpointIds = [
+                ...checkpoints,
+                `${sessionId}:${segmentNativeReplyId}`,
+              ];
+            } else if (checkpoints.length) {
+              settled.answerCheckpointIds = checkpoints;
+            }
+          } else {
+            if (answers.length) {
+              settled.answerTextParts = answers;
+            }
+            if (checkpoints.length) {
+              settled.answerCheckpointIds = checkpoints;
+            }
           }
         }
         if (

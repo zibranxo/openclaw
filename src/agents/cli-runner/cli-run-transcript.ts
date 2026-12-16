@@ -68,6 +68,7 @@ import { USAGE_COST_COMPONENTS } from "../usage.js";
 import {
   cliAssistantItemId,
   cliInterimAssistantItemId,
+  cliNativeReplyKey,
   cliUsageItemId,
 } from "./assistant-identity.js";
 import type { readClaudeChildUsage } from "./claude-child-usage.js";
@@ -261,8 +262,10 @@ export async function persistCliAssistantTranscript(params: {
   nativeIdentity?: { cliSessionId: string; externalId: string };
   sourceReplyCheckpointKey?: string;
   interim?: true;
+  commentary?: true;
   timestamp?: number;
   nativeReplies?: Iterable<CliNativeReply | CliPreToolText>;
+  answerReplyKeys?: ReadonlySet<string>;
   /** The switch view this run's reseed was served; the final reply records it. */
   contextHandoff?: ContextHandoffRecord;
 }): Promise<{
@@ -322,6 +325,11 @@ export async function persistCliAssistantTranscript(params: {
           : {
               nativeIdentity: { cliSessionId: reply.cliSessionId, externalId: reply.externalId },
               interim: true as const,
+              ...(!params.yielded &&
+              params.stopReason === "stop" &&
+              !params.answerReplyKeys?.has(cliNativeReplyKey(reply))
+                ? { commentary: true as const }
+                : {}),
             }),
         stopReason: params.stopReason,
         timestamp: reply.timestamp,
@@ -380,7 +388,12 @@ export async function persistCliAssistantTranscript(params: {
           }),
           prepareAssistantTranscriptMessage: runParams.prepareAssistantTranscriptMessage,
         });
-        if (message && narration) {
+        if (message && !usageOnly && params.stopReason === "stop" && params.commentary) {
+          const replacementText = extractAssistantTranscriptSourceText(message) || params.text;
+          message = Object.assign({}, message, {
+            openclawStreamFallback: { source: "segment", itemId: idempotencyKey, replacementText },
+          });
+        } else if (message && narration) {
           const replacementText = extractAssistantTranscriptSourceText(message);
           const fallback =
             replacementText && replacementText !== params.text
@@ -423,12 +436,12 @@ export async function persistCliAssistantTranscript(params: {
           usage: params.usage ?? buildUsageWithNoCost({}),
           timestamp: params.timestamp,
         }),
-        ...(!usageOnly && params.yielded && params.stopReason === "stop"
+        ...(!usageOnly && params.stopReason === "stop" && (params.commentary || params.yielded)
           ? {
               openclawStreamFallback: {
                 replacementText: params.text,
                 source: "segment",
-                itemId: runParams.runId,
+                itemId: params.commentary ? idempotencyKey : runParams.runId,
               },
             }
           : {}),

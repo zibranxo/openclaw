@@ -50,6 +50,7 @@ export type CliOutput = {
   preToolText?: CliPreToolText[];
   textParts?: string[];
   answerTextParts?: number[];
+  answerCheckpointIds?: string[];
   pendingNativeText?: string;
   rawText?: string;
   rawFinalText?: string;
